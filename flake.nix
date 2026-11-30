@@ -3,7 +3,6 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    flake-utils.url = "github:numtide/flake-utils";
 
     # The `sni` git submodule, pinned to the commit snfm references.
     # Update this rev when the submodule pointer changes.
@@ -13,95 +12,116 @@
     };
   };
 
-  outputs = { self, nixpkgs, flake-utils, sni-src }:
-    flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (system:
-      let
-        pkgs = nixpkgs.legacyPackages.${system};
-        inherit (pkgs) lib;
+  outputs = { self, nixpkgs, sni-src }:
+    let
+      inherit (nixpkgs) lib;
+      systems = [ "x86_64-linux" "aarch64-linux" ];
+      forAllSystems = f:
+        lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
 
-        snfm = pkgs.stdenv.mkDerivation {
-          pname = "snfm";
-          version = self.shortRev or self.dirtyShortRev or "unstable";
-          src = self;
+      mkSnfm = pkgs: pkgs.stdenv.mkDerivation {
+        pname = "snfm";
+        version = self.shortRev or self.dirtyShortRev or "unstable";
 
-          nativeBuildInputs = with pkgs; [
-            cmake
-            pkg-config
-            protobuf        # protoc
-            grpc            # grpc_cpp_plugin
-            wrapGAppsHook3  # GTK env for the wxWidgets GUI
+        src = lib.fileset.toSource {
+          root = ./.;
+          fileset = lib.fileset.unions [
+            ./CMakeLists.txt
+            ./src
+            ./include
+            ./icons
+            ./snfm_config_example.yaml
+            ./snfm_user_manual.md
           ];
+        };
 
-          buildInputs = with pkgs; [
-            grpc
-            protobuf
-            yaml-cpp
-            wxwidgets_3_2
-            gtk3
-            abseil-cpp
-            c-ares
-            re2
-            openssl
-            zlib
-          ];
+        nativeBuildInputs = with pkgs; [
+          cmake
+          ninja
+          pkg-config
+          protobuf        # protoc
+          grpc            # grpc_cpp_plugin
+          wrapGAppsHook3  # GTK env for the wxWidgets GUI
+        ];
 
-          postPatch = ''
-            # Replace the (empty) submodule dir with the pinned sources
-            rm -rf sni
-            cp -r ${sni-src} sni
-            chmod -R u+w sni
+        buildInputs = with pkgs; [
+          grpc
+          protobuf
+          yaml-cpp
+          wxwidgets_3_2
+          gtk3
+          abseil-cpp
+          c-ares
+          re2
+          openssl
+          zlib
+        ];
 
-            # nixpkgs protobuf is shared-only
-            substituteInPlace CMakeLists.txt \
-              --replace-fail "set ( Protobuf_USE_STATIC_LIBS ON )" \
-                             "set ( Protobuf_USE_STATIC_LIBS OFF )"
+        postPatch = ''
+          rm -rf sni
+          cp -r --no-preserve=mode ${sni-src} sni
 
-            # nixpkgs' wxGTK is autotools-built: use FindwxWidgets (wx-config)
-            # instead of vcpkg's wxWidgetsConfig.cmake
-            substituteInPlace CMakeLists.txt \
-              --replace-fail "find_package(wxWidgets REQUIRED CONFIG COMPONENTS core base)" \
-                             "find_package(wxWidgets REQUIRED COMPONENTS core base)"
+          # nixpkgs protobuf is shared-only
+          substituteInPlace CMakeLists.txt \
+            --replace-fail "set ( Protobuf_USE_STATIC_LIBS ON )" \
+                           "set ( Protobuf_USE_STATIC_LIBS OFF )"
 
-            # Load gRPC (and thereby protobuf's own CMake config) before the
-            # module-mode Protobuf lookup, to avoid duplicate-target errors
-            substituteInPlace CMakeLists.txt \
-              --replace-fail "find_package(Protobuf REQUIRED)" \
-                             "find_package(gRPC CONFIG REQUIRED)
-            find_package(Protobuf REQUIRED)"
-          '';
+          # nixpkgs' wxGTK is autotools-built: use FindwxWidgets (wx-config)
+          # instead of vcpkg's wxWidgetsConfig.cmake
+          substituteInPlace CMakeLists.txt \
+            --replace-fail "find_package(wxWidgets REQUIRED CONFIG COMPONENTS core base)" \
+                           "find_package(wxWidgets REQUIRED COMPONENTS core base)"
 
-          # CMakeLists.txt has no install() rules
-          installPhase = ''
-            runHook preInstall
-            install -Dm755 send_file manage_files -t $out/bin
-            install -Dm644 snfm_config_example.yaml snfm_user_manual.md \
-              -t $out/share/doc/snfm
-            runHook postInstall
-          '';
+          # Load gRPC (and thereby protobuf's own CMake config) before the
+          # module-mode Protobuf lookup, to avoid duplicate-target errors
+          substituteInPlace CMakeLists.txt \
+            --replace-fail "find_package(Protobuf REQUIRED)" \
+                           "find_package(gRPC CONFIG REQUIRED)
+          find_package(Protobuf REQUIRED)"
+        '';
 
-          meta = {
-            description = "Super Nintendo file manager and ROM launcher for SNI";
-            homepage = "https://github.com/zig-for/snfm";
-            license = lib.licenses.mit;
-            mainProgram = "manage_files";
-            platforms = lib.platforms.linux;
+        # CMakeLists.txt has no install() rules; cmake hook builds inside build/
+        installPhase = ''
+          runHook preInstall
+          install -Dm755 send_file manage_files -t $out/bin
+          install -Dm644 ../snfm_config_example.yaml ../snfm_user_manual.md \
+            -t $out/share/doc/snfm
+          runHook postInstall
+        '';
+
+        meta = {
+          description = "Super Nintendo file manager and ROM launcher for SNI";
+          homepage = "https://github.com/zig-for/snfm";
+          license = lib.licenses.mit;
+          mainProgram = "manage_files";
+          platforms = lib.platforms.linux;
+        };
+      };
+    in
+    {
+      packages = forAllSystems (pkgs: rec {
+        snfm = mkSnfm pkgs;
+        default = snfm;
+      });
+
+      apps = forAllSystems (pkgs:
+        let pkg = self.packages.${pkgs.stdenv.hostPlatform.system}.snfm; in
+        {
+          default = {
+            type = "app";
+            program = lib.getExe pkg;
           };
-        };
-      in
-      {
-        packages = {
-          inherit snfm;
-          default = snfm;
-        };
+          send_file = {
+            type = "app";
+            program = lib.getExe' pkg "send_file";
+          };
+        });
 
-        apps = {
-          default = flake-utils.lib.mkApp { drv = snfm; name = "manage_files"; };
-          send_file = flake-utils.lib.mkApp { drv = snfm; name = "send_file"; };
-        };
-
-        devShells.default = pkgs.mkShell {
-          inputsFrom = [ snfm ];
+      devShells = forAllSystems (pkgs: {
+        default = pkgs.mkShell {
+          inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.snfm ];
           packages = [ pkgs.gdb ];
         };
       });
+    };
 }
